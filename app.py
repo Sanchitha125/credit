@@ -19,8 +19,26 @@ def _connect():
 
 @st.cache_resource
 def get_pool():
-    """Return a single persistent connection (psycopg2)."""
-    return _connect()
+    """Return a single persistent connection (psycopg2) and ensure new tables exist."""
+    conn = _connect()
+    with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS credit_requests (
+                id          BIGSERIAL PRIMARY KEY,
+                from_user   BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                partner_id  BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                conn_id     BIGINT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+                amount      INTEGER NOT NULL,
+                reason      TEXT NOT NULL,
+                status      TEXT DEFAULT 'pending',
+                created     TIMESTAMPTZ DEFAULT NOW(),
+                resolved    TIMESTAMPTZ
+            );
+            CREATE INDEX IF NOT EXISTS idx_credit_requests_partner
+                ON credit_requests(partner_id, status);
+        """)
+    conn.commit()
+    return conn
 
 def get_conn():
     try:
@@ -210,7 +228,17 @@ def respond_task(task_id, action, responder_id):
             cur.execute("UPDATE tasks SET status='rejected' WHERE id=%s", (task_id,))
             conn.commit()
             log_activity(task["from_user"],
-                         f"Your task '{task['title']}' was rejected. Credits refunded. 💸")
+                         f"Your task '{task['title']}' was rejected. {task['credits']} credits refunded. 💸")
+
+        elif action == "refund" and task["status"] in ("open", "accepted"):
+            cur.execute("UPDATE users SET credits = credits + %s WHERE id = %s",
+                        (task["credits"], task["from_user"]))
+            cur.execute("UPDATE tasks SET status='refunded' WHERE id=%s", (task_id,))
+            conn.commit()
+            log_activity(task["from_user"],
+                         f"Task '{task['title']}' refunded (+{task['credits']} credits). 💸")
+            log_activity(task["to_user"],
+                         f"Task '{task['title']}' was cancelled and refunded.")
 
         elif action == "accept" and task["status"] == "open":
             cur.execute("UPDATE tasks SET status='accepted' WHERE id=%s", (task_id,))
@@ -218,18 +246,83 @@ def respond_task(task_id, action, responder_id):
             log_activity(task["from_user"], f"Your task '{task['title']}' was accepted! ✅")
 
         elif action == "complete" and task["status"] == "accepted":
-            cur.execute("UPDATE users SET credits = credits + %s WHERE id = %s",
-                        (task["credits"], task["to_user"]))
+            # Credits were already removed into escrow when the task was created.
+            # Do NOT transfer to partner; keep them spent/removed on acknowledgement.
             cur.execute(
                 "UPDATE tasks SET status='completed', completed=NOW() WHERE id=%s",
                 (task_id,)
             )
             conn.commit()
             log_activity(task["to_user"],
-                         f"You earned {task['credits']} credits for '{task['title']}'! 💰")
-            log_activity(task["from_user"], f"Task '{task['title']}' marked done! 🎉")
+                         f"Your partner acknowledged '{task['title']}' as done! ✅")
+            log_activity(task["from_user"],
+                         f"Task '{task['title']}' acknowledged done! {task['credits']} credits spent. 🎉")
 
     return True, "Done!"
+
+# ─────────────────────────────────────────────
+#  CREDIT INCREASE REQUEST HELPERS
+# ─────────────────────────────────────────────
+def request_credit_increase(from_id, partner_id, conn_id, amount, reason):
+    if amount <= 0:
+        return False, "Amount must be positive."
+    if not reason.strip():
+        return False, "Please provide a reason."
+    me = get_user(from_id)
+    run(
+        """INSERT INTO credit_requests (from_user, partner_id, conn_id, amount, reason, status)
+           VALUES (%s, %s, %s, %s, %s, 'pending')""",
+        (from_id, partner_id, conn_id, amount, reason.strip())
+    )
+    log_activity(
+        partner_id,
+        f"{me['username']} requested +{amount} credits: \"{reason.strip()}\" 💰"
+    )
+    return True, f"Request for +{amount} credits sent to your partner for acknowledgement!"
+
+def respond_credit_request(req_id, approve: bool, responder_id):
+    req = run("SELECT * FROM credit_requests WHERE id=%s", (req_id,), fetch="one")
+    if not req or req["partner_id"] != responder_id or req["status"] != "pending":
+        return False, "Request not found or already resolved."
+    conn = get_conn()
+    with conn.cursor() as cur:
+        if approve:
+            cur.execute("UPDATE users SET credits = credits + %s WHERE id = %s",
+                        (req["amount"], req["from_user"]))
+            cur.execute("UPDATE credit_requests SET status='approved', resolved=NOW() WHERE id=%s",
+                        (req_id,))
+            conn.commit()
+            log_activity(
+                req["from_user"],
+                f"Your credit increase (+{req['amount']} credits) was acknowledged! 🎉"
+            )
+            return True, f"Acknowledged! +{req['amount']} credits added to partner."
+        else:
+            cur.execute("UPDATE credit_requests SET status='rejected', resolved=NOW() WHERE id=%s",
+                        (req_id,))
+            conn.commit()
+            log_activity(
+                req["from_user"],
+                f"Your credit increase request (+{req['amount']} credits) was declined."
+            )
+            return True, "Request declined."
+
+def get_credit_requests(user_id):
+    incoming = run("""
+        SELECT cr.*, u.username AS partner_name
+        FROM credit_requests cr
+        JOIN users u ON u.id = cr.from_user
+        WHERE cr.partner_id = %s
+        ORDER BY cr.created DESC
+    """, (user_id,), fetch="all") or []
+    sent = run("""
+        SELECT cr.*, u.username AS partner_name
+        FROM credit_requests cr
+        JOIN users u ON u.id = cr.partner_id
+        WHERE cr.from_user = %s
+        ORDER BY cr.created DESC
+    """, (user_id,), fetch="all") or []
+    return incoming, sent
 
 def get_tasks_for_user(user_id):
     sent = run("""
@@ -268,7 +361,9 @@ STATUS_COLOR = {
     "accepted":  "#4CAF50",
     "completed": "#2196F3",
     "rejected":  "#e74c3c",
+    "refunded":  "#607d8b",
     "pending":   "#9b59b6",
+    "approved":  "#4CAF50",
 }
 
 def status_badge(s):
@@ -372,6 +467,11 @@ def page_home(user):
     if pending:
         st.info(f"📬 You have **{len(pending)}** pending connection request(s). Check **Connections** tab!")
 
+    incoming_cr, _ = get_credit_requests(user["id"])
+    pending_cr = [r for r in incoming_cr if r["status"] == "pending"]
+    if pending_cr:
+        st.info(f"💰 You have **{len(pending_cr)}** credit increase request(s) to acknowledge in **Connections**!")
+
     st.subheader("🔍 Find Friends")
     query = st.text_input("Search by username", placeholder="Start typing…")
 
@@ -445,6 +545,26 @@ def page_connections(user):
                     st.rerun()
         st.divider()
 
+    # Pending credit increase requests from partners
+    incoming_cr, sent_cr = get_credit_requests(user["id"])
+    pending_cr = [r for r in incoming_cr if r["status"] == "pending"]
+    if pending_cr:
+        st.subheader(f"💰 Credit Increase Requests to Acknowledge ({len(pending_cr)})")
+        for cr in pending_cr:
+            with st.container(border=True):
+                col1, col2, col3 = st.columns([3, 1, 1])
+                col1.markdown(f"**{cr['partner_name']}** wants **+{cr['amount']} credits**")
+                col1.caption(f"Reason: {cr['reason']}")
+                if col2.button("✅ Acknowledge", key=f"cr_acc_{cr['id']}"):
+                    ok, msg = respond_credit_request(cr["id"], True, user["id"])
+                    st.toast(msg)
+                    st.rerun()
+                if col3.button("❌ Decline", key=f"cr_rej_{cr['id']}"):
+                    ok, msg = respond_credit_request(cr["id"], False, user["id"])
+                    st.toast(msg)
+                    st.rerun()
+        st.divider()
+
     conns = get_connections(user["id"])
     if conns:
         st.subheader("💼 Your Connection Wallets")
@@ -459,25 +579,60 @@ def page_connections(user):
                     st.markdown(credit_chip(c["partner_credits"]), unsafe_allow_html=True)
 
                 st.markdown("---")
-                st.markdown("**🎯 Send a Task / Dare**")
-                with st.form(f"task_form_{c['conn_id']}"):
-                    title = st.text_input("Task title", placeholder="e.g. Buy me a coffee ☕")
-                    desc  = st.text_area("Description (optional)", placeholder="Details, rules…")
-                    max_cr = max(1, user["credits"])
-                    amt = st.number_input(
-                        "Credits to offer", min_value=1, max_value=max_cr,
-                        value=min(10, max_cr)
-                    )
-                    if st.form_submit_button("💸 Send Task", use_container_width=True):
-                        ok, msg = create_task(
-                            user["id"], c["partner_id"], c["conn_id"],
-                            title, desc, amt
+                tab_task, tab_boost = st.tabs(["🎯 Send a Task / Dare", "➕ Request Credit Increase"])
+
+                with tab_task:
+                    with st.form(f"task_form_{c['conn_id']}"):
+                        title = st.text_input("Task title", placeholder="e.g. Buy me a coffee ☕")
+                        desc  = st.text_area("Description (optional)", placeholder="Details, rules…")
+                        max_cr = max(1, user["credits"])
+                        amt = st.number_input(
+                            "Credits to spend (held until acknowledged done, else refunded)",
+                            min_value=1, max_value=max_cr,
+                            value=min(10, max_cr)
                         )
-                        if ok:
-                            st.success(msg)
-                            st.rerun()
-                        else:
-                            st.error(msg)
+                        if st.form_submit_button("💸 Send Task", use_container_width=True):
+                            ok, msg = create_task(
+                                user["id"], c["partner_id"], c["conn_id"],
+                                title, desc, amt
+                            )
+                            if ok:
+                                st.success(msg)
+                                st.rerun()
+                            else:
+                                st.error(msg)
+
+                with tab_boost:
+                    with st.form(f"boost_form_{c['conn_id']}"):
+                        boost_amt = st.number_input(
+                            "Credits to request", min_value=1, max_value=1000, value=20
+                        )
+                        reason = st.text_area(
+                            "Reason",
+                            placeholder="e.g. Helped with groceries / Ran out of credits…"
+                        )
+                        if st.form_submit_button("📩 Request Partner Acknowledgement", use_container_width=True):
+                            ok, msg = request_credit_increase(
+                                user["id"], c["partner_id"], c["conn_id"],
+                                boost_amt, reason
+                            )
+                            if ok:
+                                st.success(msg)
+                                st.rerun()
+                            else:
+                                st.error(msg)
+
+        if sent_cr:
+            st.divider()
+            st.subheader("📜 Your Credit Increase Requests")
+            for cr in sent_cr[:10]:
+                with st.container(border=True):
+                    st.markdown(
+                        f"**+{cr['amount']} credits** (partner: `{cr['partner_name']}`)  "
+                        + status_badge(cr["status"]),
+                        unsafe_allow_html=True
+                    )
+                    st.caption(f"Reason: {cr['reason']} • {str(cr['created'])[:16]}")
     else:
         st.markdown("""
         <div style="text-align:center;padding:3rem;color:#888">
@@ -511,10 +666,21 @@ def page_tasks(user):
                         st.caption(f"Sent: {str(t['created'])[:16]}")
                     with col2:
                         if t["status"] == "accepted":
-                            if st.button("✅ Mark Done", key=f"done_{t['id']}",
-                                         help="Confirm task completed & release credits"):
+                            if st.button("✅ Acknowledge Done", key=f"done_{t['id']}",
+                                         help="Confirm task is done (credits stay spent)"):
                                 respond_task(t["id"], "complete", user["id"])
-                                st.toast("Credits released! 💸")
+                                st.toast("Task acknowledged done! Credits spent. ✅")
+                                st.rerun()
+                            if st.button("↩️ Not Done (Refund)", key=f"ref_{t['id']}",
+                                         help="Refund credits back to your wallet"):
+                                respond_task(t["id"], "refund", user["id"])
+                                st.toast("Credits refunded! 💸")
+                                st.rerun()
+                        elif t["status"] == "open":
+                            if st.button("↩️ Cancel & Refund", key=f"can_{t['id']}",
+                                         help="Cancel task and refund credits"):
+                                respond_task(t["id"], "refund", user["id"])
+                                st.toast("Credits refunded! 💸")
                                 st.rerun()
         else:
             st.info("You haven't sent any tasks yet.")
@@ -589,15 +755,15 @@ def page_profile(user):
     st.subheader("📊 Stats")
     sent, received = get_tasks_for_user(user["id"])
     conns = get_connections(user["id"])
-    done = [t for t in received if t["status"] == "completed"]
-    earned = sum(t["credits"] for t in done)
+    done_sent = [t for t in sent if t["status"] == "completed"]
+    spent = sum(t["credits"] for t in done_sent)
 
     c1, c2, c3 = st.columns(3)
     c1.metric("Friends", len(conns))
     c2.metric("Tasks Sent", len(sent))
     c3.metric("Tasks Received", len(received))
-    c1.metric("Tasks Completed", len(done))
-    c2.metric("Credits Earned", earned)
+    c1.metric("Tasks Acknowledged", len(done_sent))
+    c2.metric("Credits Spent", spent)
     c3.metric("Credits Balance", user["credits"])
 
 # ─────────────────────────────────────────────
