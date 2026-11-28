@@ -8,23 +8,44 @@ from datetime import datetime
 # ─────────────────────────────────────────────
 #  DB CONNECTION  (Supabase / PostgreSQL)
 # ─────────────────────────────────────────────
-@st.cache_resource
-def get_pool():
-    """Return a single persistent connection (psycopg2).
-    Credentials come from .streamlit/secrets.toml or Streamlit Cloud secrets."""
-    db_url = st.secrets["supabase"]["db_url"]
-    conn = psycopg2.connect(db_url, sslmode="require")
+def _connect():
+    db_url = st.secrets["supabase"]["db_url"].strip()
+    kwargs = {"connect_timeout": 10}
+    if "sslmode=" not in db_url:
+        kwargs["sslmode"] = "require"
+    conn = psycopg2.connect(db_url, **kwargs)
     conn.autocommit = False
     return conn
 
+@st.cache_resource
+def get_pool():
+    """Return a single persistent connection (psycopg2)."""
+    return _connect()
+
 def get_conn():
-    conn = get_pool()
-    # Reconnect if the connection dropped
     try:
-        conn.cursor().execute("SELECT 1")
+        conn = get_pool()
+        if conn.closed:
+            raise psycopg2.InterfaceError("Connection closed")
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+        return conn
+    except psycopg2.OperationalError as e:
+        db_url = st.secrets["supabase"]["db_url"]
+        if "db." in db_url and ".supabase.co" in db_url:
+            st.error(
+                "❌ Cannot reach Supabase Direct URL (`db.*.supabase.co`) from Streamlit Cloud "
+                "because it is IPv6-only.\n\n"
+                "**Fix:** In Supabase Dashboard → **Connect** (or **Project Settings → Database**), "
+                "switch the method to **Session pooler** (or **Transaction pooler**) and copy that "
+                "`pooler.supabase.com` URI into your Streamlit Cloud **Secrets**."
+            )
+            st.stop()
+        st.cache_resource.clear()
+        return _connect()
     except Exception:
-        conn.reset()
-    return conn
+        st.cache_resource.clear()
+        return _connect()
 
 def run(sql, params=(), fetch="none"):
     """Execute SQL and optionally fetch rows as dicts."""
