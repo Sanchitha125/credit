@@ -1,0 +1,12 @@
+# Secrets — NEVER push to GitHub
+.streamlit/secrets.toml
+
+# Local database (now replaced by Supabase)
+*.db
+
+# Python
+__pycache__/
+*.py[cod]
+.env
+venv/
+.venv/
